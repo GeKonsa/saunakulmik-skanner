@@ -1,0 +1,324 @@
+<!doctype html>
+<html lang="et">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-eEyavN/jIJLcpcOVx4AV3vltGU3s3Xo7OzoVlxdhuDs='; style-src 'sha256-RC9zqbCEzMvbYEWHxfLOX6K2lnIjtaIicyM7lQRiQ5I='; media-src blob:; img-src blob:; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'">
+<title>Skanni ost · Saunakülmik</title>
+<style>
+:root{color-scheme:dark;font:16px/1.45 system-ui,sans-serif;background:#111112;color:#f8eddb}
+*{box-sizing:border-box}main{max-width:34rem;margin:auto;padding:1rem}
+h1{font-size:1.55rem;margin:.5rem 0}video{display:block;width:100%;max-height:49vh;background:#080809;border-radius:.65rem}
+button,input{width:100%;min-height:44px;font:inherit;border:1px solid #62584f;border-radius:.6rem;padding:.5rem .65rem;background:#202022;color:#f8eddb}
+button{font-weight:650;cursor:pointer}button:disabled{opacity:.55}.actions{display:flex;gap:.45rem;margin-top:.7rem}.actions button{flex:1}
+button[aria-pressed=true]{color:#ffa365;border-color:#ffa365}label{display:block;margin:.5rem 0}
+summary{padding:.75rem 0;cursor:pointer}a{display:inline-flex;align-items:center;color:#ffb581;min-height:44px}
+#scan-status{color:#e2d4c7;margin:.65rem 0}button:focus-visible,input:focus-visible,summary:focus-visible,a:focus-visible{outline:2px solid #ffa365;outline-offset:3px}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<h1>Skanni ost</h1>
+<video id="camera" playsinline muted hidden></video>
+<p id="scan-status" role="status">Luba telefonil kaamerat kasutada.</p>
+<div class="actions">
+<button id="open-camera" type="button">Ava skanner</button>
+<button id="torch" type="button" aria-pressed="false" hidden>Lülita valgus sisse</button>
+</div>
+<button id="take-photo" type="button" hidden>Pildista vöötkoodi</button>
+<input id="photo" type="file" accept="image/*" capture="environment" hidden>
+<details id="manual"><summary>Sisesta vöötkoodi numbrid</summary>
+<form id="code-form"><label>Vöötkood<input id="code" inputmode="numeric" pattern="[0-9]{8}|[0-9]{12,14}" required></label>
+<button>Otsi toodet</button></form>
+</details>
+<a id="back" rel="noreferrer">Tagasi külmikusse</a>
+</main>
+<script>
+'use strict';
+const APP_URL="https://script.google.com/macros/s/AKfycby1NxDtjB6ohdexmnwn3wtCUVmyNdLC25FyxTw_2PNtPhI_ASMI85TBanMx3GFChYbG/exec";
+const $=id=>document.getElementById(id);
+let media=null, cameraVersion=0, busy=false;
+function scanStatus(message) { $('scan-status').textContent=message; }
+function cameraFailed(error) {
+  scanStatus(error?.name==='NotAllowedError' ? 'Luba brauseris kaamera, pildista vöötkoodi või sisesta kood pakendilt.' : 'Kaamera ei avanenud. Pildista vöötkoodi või sisesta pakendilt numbrid.');
+  $('take-photo').hidden=false;
+  $('manual').open=true;
+}
+function cancelLookup() {}
+function lookup(code) {
+  if (busy) return;
+  if (!validCode(code)) {
+    scanStatus('Vöötkoodi kontrollnumber ei klapi. Kontrolli pakendil olevaid numbreid.');
+    $('code').focus();
+    return;
+  }
+  busy=true;
+  stopCamera();
+  scanStatus('Loetud '+code+'. Avan toote külmikus…');
+  const destination=new URL(APP_URL);
+  destination.searchParams.set('scan','1');
+  destination.searchParams.set('barcode',code);
+  location.replace(destination.href);
+}
+
+function validCode(code) {
+  if (!/^(?:\d{8}|\d{12,14})$/.test(code)) return false;
+  return [...code].reverse().reduce((sum,digit,index)=>sum+Number(digit)*(index%2?3:1),0)%10===0;
+}
+function stopCamera() {
+  cameraVersion++;
+  media?.getTracks().forEach(track=>track.stop());
+  media=null;
+  $('camera').srcObject=null; $('camera').hidden=true;
+  $('open-camera').textContent='Ava skanner';
+  const torch=$('torch');
+  torch.hidden=true;torch.disabled=false;
+  torch.setAttribute('aria-pressed','false');
+  torch.textContent='Lülita valgus sisse';
+}
+async function prepareTrack(track) {
+  if (!track?.getCapabilities) return;
+  try {
+    const capabilities=track.getCapabilities();
+    $('torch').hidden=!(capabilities.torch===true || capabilities.torch?.includes?.(true));
+    if (capabilities.focusMode?.includes('continuous')) {
+      await track.applyConstraints({advanced:[{focusMode:'continuous'}]});
+    }
+  } catch { /* Jätka seadme automaatseadega. */ }
+}
+$('torch').onclick=async()=>{
+  const track=media?.getVideoTracks()[0];
+  if (!track) return;
+  const button=$('torch'), on=button.getAttribute('aria-pressed')!=='true';
+  button.disabled=true;
+  try {
+    await track.applyConstraints({advanced:[{torch:on}]});
+    if (track!==media?.getVideoTracks()[0]) return;
+    const active=track.getSettings?.().torch ?? on;
+    button.setAttribute('aria-pressed',String(active));
+    button.textContent=active?'Lülita valgus välja':'Lülita valgus sisse';
+  } catch {
+    if(track===media?.getVideoTracks()[0]) scanStatus('Kaamera valgusti ei lülitunud. Suuna pakend valguse poole.');
+  } finally { button.disabled=false; }
+};
+async function openCamera() {
+  cancelLookup();
+  if (media) { stopCamera(); return; }
+  const version=++cameraVersion;
+  try {
+    const stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}},audio:false});
+    if (version!==cameraVersion) { stream.getTracks().forEach(track=>track.stop()); return; }
+    media=stream;
+    const video=$('camera'); video.srcObject=stream; video.hidden=false;
+    $('open-camera').textContent='Sulge kaamera';
+    await video.play();
+    if (version!==cameraVersion) return;
+    await prepareTrack(stream.getVideoTracks()[0]);
+    if (version!==cameraVersion) return;
+    scanStatus('Hoia kogu vöötkood teravalt kaadris. Vajadusel pildista või sisesta pakendilt numbrid.');
+    liveFrame(version);
+  } catch (error) {
+    if (version!==cameraVersion) return;
+    stopCamera();
+    cameraFailed(error);
+  }
+}
+let nativeDetectorPromise;
+async function nativeBarcode(source) {
+  if (!('BarcodeDetector' in window)) return '';
+  try {
+    if (!nativeDetectorPromise) {
+      nativeDetectorPromise=BarcodeDetector.getSupportedFormats().then(formats=>{
+        const supported=formats.filter(f=>['ean_8','ean_13','upc_a','itf'].includes(f));
+        return supported.length ? new BarcodeDetector({formats:supported}) : null;
+      }).catch(()=>null);
+    }
+    const detector=await nativeDetectorPromise;
+    if (detector) {
+      const hits=await detector.detect(source);
+      return hits.find(hit=>validCode(hit.rawValue))?.rawValue || '';
+    }
+  } catch { /* Jätka seadmes pildi järgi lugemisega. */ }
+  return '';
+}
+async function liveFrame(version) {
+  if (!media || version!==cameraVersion) return;
+  const video=$('camera');
+  let code=await nativeBarcode(video);
+  if (version!==cameraVersion) return;
+  if (!code && video.readyState>=2) {
+    try { code=scanImage(video); }
+    catch { stopCamera();scanStatus('Kaadrilugemine ei õnnestunud. Pildista vöötkoodi või sisesta numbrid.');return; }
+  }
+  if (code && !busy) lookup(code);
+  else setTimeout(()=>liveFrame(version),220);
+}
+
+const LEFT=['0001101','0011001','0010011','0111101','0100011','0110001','0101111','0111011','0110111','0001011'];
+const RIGHT=LEFT.map(bits=>bits.replace(/[01]/g,bit=>bit==='0'?'1':'0'));
+const EVEN=RIGHT.map(bits=>[...bits].reverse().join(''));
+const PARITIES=['LLLLLL','LLGLGG','LLGGLG','LLGGGL','LGLLGG','LGGLLG','LGGGLL','LGLGLG','LGLGGL','LGGLGL'];
+function decodeBits(bits) {
+  const long=bits.length===95;
+  const half=long?6:4, middle=3+half*7;
+  if(!bits.startsWith('101') || !bits.endsWith('101') || bits.slice(middle,middle+5)!=='01010')return '';
+  let parity='', code='';
+  for(let i=0;i<half;i++){
+    const part=bits.slice(3+i*7,10+i*7), left=LEFT.indexOf(part);
+    const even=long?EVEN.indexOf(part):-1;
+    if(left<0 && even<0)return '';
+    parity+=left<0?'G':'L';code+=left<0?even:left;
+  }
+  if(long){
+    const first=PARITIES.indexOf(parity);
+    if(first<0)return '';
+    code=first+code;
+  }
+  for(let i=0;i<half;i++){
+    const part=bits.slice(middle+5+i*7,middle+12+i*7);
+    const digit=RIGHT.indexOf(part);
+    if(digit<0)return '';
+    code+=digit;
+  }
+  const sum=[...code].reverse().reduce((s,d,i)=>s+Number(d)*(i%2?3:1),0);
+  return sum%10?'':code;
+}
+function decodeLine(line) {
+  const runs=[0];
+  for(let i=1;i<line.length;i++)if(line[i]!==line[i-1])runs.push(i);
+  runs.push(line.length);
+  for(let start=1;start<runs.length-43;start++){
+    if(!line[runs[start]])continue;
+    for(const [modules,count] of [[95,59],[67,43]]){
+      const end=runs[start+count];if(!end)continue;
+      const width=(end-runs[start])/modules;
+      if(width<1 || runs[start]-runs[start-1]<width*2 || (runs[start+count+1]||end)-end<width*2)continue;
+      // On a tilted or curved label, a printed module has different apparent
+      // widths at the two ends. Measure each digit against its own seven modules.
+      const digits=modules===95?6:4;
+      let bits='', pos=start;
+      function readGroup(runCount,moduleCount) {
+        const pitch=(runs[pos+runCount]-runs[pos])/moduleCount;
+        if(pitch<.8 || pitch<width*.48 || pitch>width*1.9)return false;
+        let group='';
+        for(let r=0;r<runCount;r++){
+          const ratio=(runs[pos+r+1]-runs[pos+r])/pitch;
+          const n=Math.round(ratio);
+          if(n<1 || n>4 || (runCount===moduleCount && n!==1))return false;
+          group+=String(line[runs[pos+r]]).repeat(n);
+        }
+        if(group.length!==moduleCount)return false;
+        bits+=group;pos+=runCount;return true;
+      }
+      if(!readGroup(3,3))continue;
+      function readDigits() {
+        for(let d=0;d<digits;d++)if(!readGroup(4,7))return false;
+        return true;
+      }
+      if(!readDigits() || !readGroup(5,5) || !readDigits() || !readGroup(3,3)){
+        bits='';
+        for(let j=0;j<modules;j++)bits+=line[Math.floor(runs[start]+(j+.5)*width)];
+      }
+      const result=decodeBits(bits) || decodeBits([...bits].reverse().join(''));
+      if(result)return result;
+    }
+  }
+  return '';
+}
+const capture=document.createElement('canvas');
+function decodeShadedLine(pixels,count,binary,smooth,levels) {
+  // A shadow or a bright reflection makes one threshold for the whole line unreliable.
+  // Smooth sensor noise, then compare each pixel with the light in its own neighborhood.
+  const block=Math.max(16,Math.min(64,Math.round(count/22)));
+  let low=255,high=0;
+  for(let i=0;i<count;i++){
+    const previous=pixels[Math.max(0,i-1)], next=pixels[Math.min(count-1,i+1)];
+    smooth[i]=(previous+2*pixels[i]+next+2)>>2;
+    low=Math.min(low,smooth[i]);high=Math.max(high,smooth[i]);
+    if((i+1)%block===0 || i===count-1){
+      levels[Math.floor(i/block)]=(low+high)*.5;
+      low=255;high=0;
+    }
+  }
+  const last=Math.floor((count-1)/block);
+  for(let i=0;i<count;i++){
+    const position=Math.max(0,Math.min(last,i/block-.5));
+    const bin=Math.floor(position), fraction=position-bin;
+    const threshold=levels[bin]+fraction*(levels[Math.min(last,bin+1)]-levels[bin]);
+    binary[i]=Number(smooth[i]<threshold-1);
+  }
+  return decodeLine(binary.subarray(0,count));
+}
+function scanImage(source) {
+  const width=source.videoWidth || source.naturalWidth || source.width;
+  const height=source.videoHeight || source.naturalHeight || source.height;
+  if(!width || !height)return '';
+  const maxEdge=source.videoWidth?1152:2048;
+  const scale=Math.min(1,maxEdge/Math.max(width,height));
+  const w=Math.max(1,Math.round(width*scale)), h=Math.max(1,Math.round(height*scale));
+  if(capture.width!==w)capture.width=w;
+  if(capture.height!==h)capture.height=h;
+  const ctx=capture.getContext('2d',{willReadFrequently:true});
+  ctx.drawImage(source,0,0,capture.width,capture.height);
+  const {data}=ctx.getImageData(0,0,capture.width,capture.height);
+  const pixels=new Uint8Array(Math.max(w,h)), binary=new Uint8Array(pixels.length);
+  const smooth=new Uint8Array(pixels.length), levels=new Float32Array(Math.ceil(pixels.length/16)+1);
+  for(const slope of [0,.5,-.5,1,-1])for(const vertical of [false,true]){
+    const length=vertical?h:w, cross=vertical?w:h;
+    // Sample on either side along the approximate direction of the bars.
+    // This suppresses sensor noise without blurring adjacent thin bars together.
+    const acrossX=vertical?2:-Math.round(2*slope), acrossY=vertical?-Math.round(2*slope):2;
+    const across=4*(acrossY*w+acrossX);
+    for(const fraction of [.5,.33,.67,.2,.8,.42,.58]){
+      let count=0, low=255, high=0;
+      for(let i=0;i<length;i++){
+        const j=Math.floor(cross*fraction+(i-length/2)*slope);
+        if(j<0 || j>=cross)continue;
+        const offset=4*(vertical ? i*w+j : j*w+i);
+        const x=vertical?j:i, y=vertical?i:j;
+        const delta=x<2 || x>=w-2 || y<2 || y>=h-2 ? 0 : across;
+        const light=(77*(data[offset-delta]+2*data[offset]+data[offset+delta])+
+          150*(data[offset-delta+1]+2*data[offset+1]+data[offset+delta+1])+
+          29*(data[offset-delta+2]+2*data[offset+2]+data[offset+delta+2]))>>10;
+        pixels[count++]=light;low=Math.min(low,light);high=Math.max(high,light);
+      }
+      if(high-low<9 || count<67)continue;
+      for(const percent of [.5,.37,.63]){
+        const threshold=low+(high-low)*percent;
+        for(let i=0;i<count;i++)binary[i]=Number(pixels[i]<threshold);
+        const code=decodeLine(binary.subarray(0,count));
+        if(code)return code;
+      }
+      const localCode=decodeShadedLine(pixels,count,binary,smooth,levels);
+      if(localCode)return localCode;
+    }
+  }
+  return '';
+}
+
+$('back').href=APP_URL;
+$('open-camera').onclick=()=>openCamera();
+$('take-photo').onclick=()=>{stopCamera();$('photo').click();};
+$('photo').onchange=async event=>{
+  const file=event.target.files[0];event.target.value='';
+  if(!file || busy)return;
+  const version=++cameraVersion, url=URL.createObjectURL(file);
+  try {
+    const picture=new Image();picture.src=url;await picture.decode();
+    const code=await nativeBarcode(picture) || scanImage(picture);
+    if(version!==cameraVersion)return;
+    if(code)lookup(code);
+    else scanStatus('Koodi ei tuvastatud. Pildista otse ja jäta kogu vöötkood kaadrisse või sisesta numbrid.');
+  } catch { if(version===cameraVersion)scanStatus('Fotot ei saanud avada. Sisesta pakendilt numbrid.'); }
+  finally { URL.revokeObjectURL(url); }
+};
+$('code-form').onsubmit=event=>{event.preventDefault();lookup($('code').value.trim());};
+window.addEventListener('pagehide',stopCamera);
+document.addEventListener('visibilitychange',()=>{if(document.hidden && media)stopCamera();});
+if(window.top===window.self && window.isSecureContext && navigator.mediaDevices?.getUserMedia) openCamera();
+else cameraFailed();
+</script>
+</body>
+</html>
